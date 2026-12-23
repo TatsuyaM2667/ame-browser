@@ -1,0 +1,5 @@
+/bin/
+/lib/
+/media/target/
+.zig-cache/
+zig-out/

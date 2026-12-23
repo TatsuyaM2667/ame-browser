@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ame
+GenericName=Terminal Web Browser
+Comment=Terminal web browser with a light reading mode and a Chromium mode
+Exec=ame
+Icon=web-browser
+Terminal=true
+Categories=Network;WebBrowser;
+Keywords=browser;web;terminal;
