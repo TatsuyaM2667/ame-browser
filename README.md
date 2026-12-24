@@ -25,7 +25,7 @@ make smoke       # 端末の中で ame を実際に操作するテスト（ブ�
 |----|--------|------|
 | Linux（Arch、Chimera など） | `make` | Zig 0.17、Odin dev-2026-11、Rust 1.89 以降 |
 | macOS | `make` | 画像は共有メモリを使わず端末へ直接送るため、本物モードは Linux より重くなる |
-| FreeBSD | `gmake` | `pkg install odin zig rust gmake curl chromium` |
+| FreeBSD | `gmake` | `pkg install zig rust gmake curl chromium`。Odin は `pkg` にない時期があり、その場合はソースからビルドする（手順は `.github/workflows/ci.yml`） |
 | Windows 10 / 11 | `build.bat` | Visual Studio の C++ ビルドツールが必要。`bin\ame.exe` ができる。本物モードは Chrome か標準の Edge を使う |
 
 OpenBSD と NetBSD はコードの型検査だけで、動作は未確認です。
