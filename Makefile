@@ -7,8 +7,8 @@ ifeq ($(shell uname -s),Linux)
 LINK    := -Wl,--allow-multiple-definition
 RELEASE := $(LINK),--gc-sections,-s
 else ifeq ($(shell uname -s),Darwin)
-LINK    :=
-RELEASE := -Wl,-dead_strip
+LINK    := -Wl,-dead_strip
+RELEASE := $(LINK)
 else
 LINK    := -lexecinfo
 RELEASE := $(LINK) -Wl,--gc-sections,-s

@@ -25,6 +25,13 @@ jobs:
           echo "$PWD/zig/ziglang" >> $GITHUB_PATH
       - run: make
       - run: make test
+      - name: debug
+        run: |
+          which -a chromium chromium-browser google-chrome google-chrome-stable || true
+          for b in chromium google-chrome; do
+            printf '#!/bin/sh\nexec %s "$@" 2>/tmp/%s.log\n' $b $b > /tmp/$b-w && chmod +x /tmp/$b-w
+            echo "=== $b"; AME_CHROMIUM=/tmp/$b-w python3 tests/smoke.py bin/ame | cut -c1-300 || true; tail -15 /tmp/$b.log
+          done
       - run: make smoke
 
   arch:
@@ -88,11 +95,15 @@ jobs:
       - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
         with:
           usesh: true
+          release: "14.4" # the package builds for 15 have no Chromium at the moment
           prepare: |
             mkdir -p /usr/local/etc/pkg/repos
-            echo 'FreeBSD-ports: { url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest" }' > /usr/local/etc/pkg/repos/latest.conf
-            pkg install -y odin zig rust chromium gmake python3 curl
+            echo 'FreeBSD: { url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest" }' > /usr/local/etc/pkg/repos/latest.conf
+            pkg install -y llvm20 zig rust chromium gmake bash git python3 curl
+            git clone -q --depth 1 -b dev-2026-11 https://github.com/odin-lang/Odin /opt/odin
+            cd /opt/odin && LLVM_CONFIG=llvm-config20 CXX=clang++ gmake release
           run: |
+            export PATH=/opt/odin:$PATH
             gmake
             gmake test
             printf '#!/bin/sh\nexec chrome --no-sandbox "$@"\n' > /tmp/browser && chmod +x /tmp/browser
