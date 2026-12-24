@@ -25,14 +25,8 @@ jobs:
           echo "$PWD/zig/ziglang" >> $GITHUB_PATH
       - run: make
       - run: make test
-      - name: debug
-        run: |
-          which -a chromium chromium-browser google-chrome google-chrome-stable || true
-          for b in chromium google-chrome; do
-            printf '#!/bin/sh\nexec %s "$@" 2>/tmp/%s.log\n' $b $b > /tmp/$b-w && chmod +x /tmp/$b-w
-            echo "=== $b"; AME_CHROMIUM=/tmp/$b-w python3 tests/smoke.py bin/ame | cut -c1-300 || true; tail -15 /tmp/$b.log
-          done
-      - run: make smoke
+      # The chromium on this machine is a bare snapshot that Ubuntu gives no sandbox, so it cannot start.
+      - run: AME_CHROMIUM=google-chrome make smoke
 
   arch:
     runs-on: ubuntu-latest

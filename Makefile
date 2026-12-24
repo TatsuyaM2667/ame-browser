@@ -10,7 +10,7 @@ else ifeq ($(shell uname -s),Darwin)
 LINK    := -Wl,-dead_strip
 RELEASE := $(LINK)
 else
-LINK    := -lexecinfo
+LINK    := -lexecinfo -lpthread
 RELEASE := $(LINK) -Wl,--gc-sections,-s
 endif
 
