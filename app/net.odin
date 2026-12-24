@@ -1,9 +1,9 @@
 package ame
 
-import "core:c/libc"
 import "core:fmt"
 import "core:net"
 import "core:os"
+import "core:slice"
 import "core:strings"
 
 // Built from core/render.zig by `make lib/libame_core.a`.
@@ -13,12 +13,10 @@ foreign core {
 	ame_render :: proc(html: [^]u8, html_len: uint, width: uint, out: [^]u8, out_cap: uint) -> uint ---
 }
 
-// libc popen/pclose are missing from core:c/libc.
-FILE :: libc.FILE
-foreign import sysc "system:c"
-foreign sysc {
-	popen  :: proc(command: cstring, mode: cstring) -> ^FILE ---
-	pclose :: proc(stream: ^FILE) -> i32 ---
+foreign import media_run "../lib/libame_media.a"
+foreign media_run {
+	ame_run      :: proc(args: [^]cstring, n: uint, len: ^uint) -> [^]u8 ---
+	ame_run_free :: proc(data: [^]u8, len: uint) ---
 }
 
 OUT_CAP  :: 8 << 20
@@ -45,36 +43,29 @@ Shortcut :: struct {
 	url:   string,
 }
 
-// Runs a shell command and returns its stdout. Build the command only from trusted parts.
-capture :: proc(cmd: string) -> []byte {
-	f := popen(strings.clone_to_cstring(cmd, context.temp_allocator), "r")
-	if f == nil {
+// Runs a program (no shell) and returns its output in the temp allocator, or nil.
+capture :: proc(args: ..string) -> []byte {
+	list := make([]cstring, len(args), context.temp_allocator)
+	for a, i in args {
+		list[i] = strings.clone_to_cstring(a, context.temp_allocator)
+	}
+	n: uint
+	data := ame_run(raw_data(list), len(list), &n)
+	if data == nil {
 		return nil
 	}
-	defer pclose(f)
-
-	body: [dynamic]byte
-	chunk: [4096]byte
-	for {
-		n := libc.fread(&chunk[0], 1, len(chunk), f)
-		if n == 0 {
-			break
-		}
-		append(&body, ..chunk[:n])
-	}
-	return body[:]
+	defer ame_run_free(data, n)
+	return slice.clone(data[:n], context.temp_allocator)
 }
 
 // shortcut: fetches through curl (https works, curl must be installed); swap for a native TLS client later.
 fetch :: proc(url: string) -> []byte {
-	// Only safe characters reach the shell: the URL is single-quoted below.
 	for i in 0 ..< len(url) {
-		c := url[i]
-		if c <= ' ' || c == 0x7f || c == '\'' {
+		if url[i] <= ' ' || url[i] == 0x7f {
 			return nil
 		}
 	}
-	return capture(fmt.tprintf("curl -sL --max-time 15 --max-filesize 20000000 -A 'ame/0.1' '%s'", url))
+	return capture("curl", "-sL", "--max-time", "15", "--max-filesize", "20000000", "-A", "ame/0.1", "--url", url)
 }
 
 urlencode :: proc(s: string) -> string {
@@ -221,8 +212,8 @@ write_list :: proc(b: ^strings.Builder, items: []Shortcut, limit: int) {
 // Internal pages, rendered like any other HTML.
 about_html :: proc(name: string) -> []byte {
 	b := strings.builder_make(context.temp_allocator)
-	marks := load_firefox("B")
-	hist := load_firefox("H")
+	lists := load_firefox(BOOKMARKS_SQL, HISTORY_SQL)
+	marks, hist := lists[0], lists[1]
 	switch name {
 	case "about:home":
 		strings.write_string(&b, "<h1>ame</h1><p>o で検索・アドレス入力 ／ 数字＋Enter でリンクを開く ／ B ブックマーク ／ H 履歴</p>")
@@ -322,39 +313,62 @@ load_page :: proc(url: string, width: int) -> (p: Page, ok: bool) {
 	return p, true
 }
 
-// Finds firefox-import.sh: $AME_DATA_DIR, the install prefixes, then the source tree.
-find_script :: proc() -> string {
-	candidates: [dynamic]string
-	if dir := os.get_env("AME_DATA_DIR", context.temp_allocator); dir != "" {
-		append(&candidates, fmt.tprintf("%s/firefox-import.sh", dir))
+// The Firefox profile that is signed in to a Firefox Account (so synced data is included), or "".
+firefox_profile :: proc() -> string {
+	when ODIN_OS == .Windows {
+		roots := []string{fmt.tprintf("%s/Mozilla/Firefox/Profiles", os.get_env("APPDATA", context.temp_allocator))}
+	} else {
+		home := os.get_env("HOME", context.temp_allocator)
+		when ODIN_OS == .Darwin {
+			roots := []string{fmt.tprintf("%s/Library/Application Support/Firefox/Profiles", home)}
+		} else {
+			roots := []string{fmt.tprintf("%s/.config/mozilla/firefox", home), fmt.tprintf("%s/.mozilla/firefox", home)}
+		}
 	}
-	if home := os.get_env("HOME", context.temp_allocator); home != "" {
-		append(&candidates, fmt.tprintf("%s/.local/share/ame/firefox-import.sh", home))
-	}
-	append(&candidates, "/usr/local/share/ame/firefox-import.sh")
-	append(&candidates, "/usr/share/ame/firefox-import.sh")
-	append(&candidates, "scripts/firefox-import.sh")
-	for c in candidates {
-		if os.exists(c) {
-			return c
+	for root in roots {
+		dirs, _ := os.read_all_directory_by_path(root, context.temp_allocator)
+		for d in dirs {
+			if os.exists(fmt.tprintf("%s/places.sqlite", d.fullpath)) && os.exists(fmt.tprintf("%s/signedInUser.json", d.fullpath)) {
+				return d.fullpath
+			}
 		}
 	}
 	return ""
 }
 
-// Reads Firefox bookmarks (kind B) or history (kind H) through scripts/firefox-import.sh.
-load_firefox :: proc(kind: string) -> []Shortcut {
-	script := find_script()
-	if script == "" {
-		return nil
+BOOKMARKS_SQL :: `select replace(replace(coalesce(b.title,''),char(9),' '),char(10),' '), p.url
+	from moz_bookmarks b join moz_places p on p.id = b.fk
+	where b.type = 1 and p.url like 'http%' order by b.dateAdded desc limit 200;`
+HISTORY_SQL :: `select replace(replace(coalesce(title,''),char(9),' '),char(10),' '), url
+	from moz_places where url like 'http%' and last_visit_date is not null
+	order by last_visit_date desc limit 200;`
+
+// Runs each query on a copy of Firefox's database, so Firefox can keep running. Needs sqlite3.
+load_firefox :: proc(queries: ..string) -> [][]Shortcut {
+	lists := make([][]Shortcut, len(queries), context.temp_allocator)
+	profile := firefox_profile()
+	if profile == "" {
+		return lists
 	}
-	raw := capture(fmt.tprintf("sh '%s' %s", script, kind))
-	list: [dynamic]Shortcut
-	for line in strings.split_lines(string(raw)) {
-		parts := strings.split(line, "\t", context.temp_allocator)
-		if len(parts) == 3 {
-			append(&list, Shortcut{title = strings.clone(parts[1]), url = strings.clone(parts[2])})
+	tmp, err := os.make_directory_temp("", "ame-*", context.temp_allocator)
+	if err != nil {
+		return lists
+	}
+	defer os.remove_all(tmp)
+	db := fmt.tprintf("%s/places.sqlite", tmp)
+	if os.copy_file(db, fmt.tprintf("%s/places.sqlite", profile)) != nil {
+		return lists
+	}
+	os.copy_file(fmt.tprintf("%s-wal", db), fmt.tprintf("%s/places.sqlite-wal", profile))
+	for sql, i in queries {
+		list := make([dynamic]Shortcut, context.temp_allocator)
+		for line in strings.split_lines(string(capture("sqlite3", "-separator", "\t", db, sql)), context.temp_allocator) {
+			title, tab, url := strings.partition(line, "\t")
+			if tab != "" {
+				append(&list, Shortcut{title = title, url = url})
+			}
 		}
+		lists[i] = list[:]
 	}
-	return list[:]
+	return lists
 }

@@ -2,7 +2,7 @@
 //! the terminal's keys and mouse go back as browser input.
 //!
 //! Transport is CDP over a pipe (no TCP port, so no other program can drive the browser).
-//! A reader thread handles all messages; it wakes the UI loop through `ame_chrome_fd`.
+//! A reader thread handles all messages; it wakes the UI loop through `sys::wake`.
 //! Flow control: one picture is in flight at a time. The next one is drawn (and Chromium is told to
 //! send more) only after the terminal has confirmed the last, so a slow terminal drops frames
 //! instead of lagging behind.
@@ -10,16 +10,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CStr;
 use std::io::{BufRead, BufReader, Write};
 use std::os::raw::c_char;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::{json, Value};
 
-use crate::{graphics, half_block_string, kitty_chunks, shm_name, shm_write, write_stdout, Graphics};
+use crate::{graphics, half_block_cells, half_block_string, kitty_chunks, shm_name, sys, write_stdout, Graphics};
 
 const IMAGE_ID: u32 = 7301;
 /// A terminal that never confirms a picture must not freeze the page.
@@ -84,7 +84,7 @@ struct Shared {
 }
 
 struct Link {
-    stdin: Mutex<ChildStdin>,
+    stdin: Mutex<std::io::PipeWriter>,
     shared: Mutex<Shared>,
     cond: Condvar,
     next: AtomicU64,
@@ -113,22 +113,6 @@ static CLOSING: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Self-pipe that makes the UI loop's poll() return when something arrived.
-fn wake_fds() -> [i32; 2] {
-    static FDS: OnceLock<[i32; 2]> = OnceLock::new();
-    *FDS.get_or_init(|| {
-        let mut fds = [-1; 2];
-        // SAFETY: fds has room for the two descriptors pipe2 writes.
-        unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
-        fds
-    })
-}
-
-pub(crate) fn wake() {
-    // SAFETY: one byte from a local buffer; a full pipe already means "awake".
-    unsafe { libc::write(wake_fds()[1], [1u8].as_ptr().cast(), 1) };
 }
 
 /// Page text shown in the UI must not carry terminal control codes.
@@ -333,7 +317,7 @@ impl Link {
             }
             _ => return,
         }
-        wake();
+        sys::wake();
     }
 
     fn ack(&self, session: &str, ack: &Value) {
@@ -352,7 +336,7 @@ fn read_loop(link: Arc<Link>, out: impl std::io::Read) {
             match msg["id"].as_u64() {
                 Some(id) => {
                     link.on_reply(id, &msg);
-                    wake();
+                    sys::wake();
                 }
                 None => link.on_event(&msg),
             }
@@ -365,7 +349,7 @@ fn read_loop(link: Arc<Link>, out: impl std::io::Read) {
     s.tabs.clear();
     drop(s);
     link.cond.notify_all();
-    wake();
+    sys::wake();
 }
 
 /// The command that runs Chromium: $AME_CHROMIUM, else a known name in $PATH, else a Flatpak app.
@@ -373,78 +357,59 @@ fn find_browser(profile: &std::path::Path) -> Option<Vec<String>> {
     if let Some(b) = std::env::var("AME_CHROMIUM").ok().filter(|b| !b.is_empty()) {
         return Some(vec![b]);
     }
-    let path = std::env::var_os("PATH")?;
-    let native = ["chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "brave"]
-        .into_iter()
-        .find(|name| std::env::split_paths(&path).any(|d| d.join(name).is_file()));
-    if let Some(name) = native {
-        return Some(vec![name.into()]);
-    }
-    let user = data_home()?.join("flatpak/app");
-    let system = std::path::PathBuf::from("/var/lib/flatpak/app");
-    ["org.chromium.Chromium", "com.google.Chrome", "com.brave.Browser"]
-        .into_iter()
-        .find(|id| user.join(id).is_dir() || system.join(id).is_dir())
-        // The sandbox does not see ame's profile folder unless it is passed in.
-        .map(|id| ["flatpak", "run", &format!("--filesystem={}", profile.display()), id].map(String::from).to_vec())
+    sys::installed_browser(profile)
 }
 
-fn data_home() -> Option<std::path::PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .filter(|d| !d.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))
+/// Where ame keeps its data; app/real.odin (data_dir) must agree.
+pub(crate) fn data_home() -> Option<std::path::PathBuf> {
+    let dir = |name| std::env::var_os(name).filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+    #[cfg(windows)]
+    let default = dir("LOCALAPPDATA");
+    #[cfg(not(windows))]
+    let default = dir("HOME").map(|h| h.join(".local/share"));
+    dir("XDG_DATA_HOME").or(default)
 }
 
 /// ame's own profile, so logins persist and the user's normal Chromium profile is never touched.
 fn profile_dir() -> Option<std::path::PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-    let dir = data_home()?.join("ame/chromium");
-    // It holds cookies: readable by the user only.
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
+    let dir = data_home()?.join("ame").join("chromium");
+    let mut make = std::fs::DirBuilder::new();
+    // It holds cookies: readable by the user only. On Windows %LOCALAPPDATA% already is.
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make.recursive(true).create(&dir).ok()?;
     Some(dir)
 }
 
 /// Held while a browser uses the profile. Chromium's own check fails between Flatpak sandboxes, and two
 /// browsers on one profile would corrupt it. The lock ends with the process, so a crash cannot leave it.
 fn lock_profile(profile: &std::path::Path) -> Option<std::fs::File> {
-    use std::os::fd::AsRawFd;
     let file = std::fs::File::create(profile.with_extension("lock")).ok()?;
-    // SAFETY: flock on a descriptor we own.
-    (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file)
+    file.try_lock().is_ok().then_some(file)
 }
 
 /// Flags shared by the headless browser and `ame login`; both must store cookies the same way.
-fn base_args(profile: &std::path::Path) -> [String; 5] {
-    [
+fn base_args(profile: &std::path::Path) -> Vec<String> {
+    let mut args = vec![
         format!("--user-data-dir={}", profile.display()),
-        "--password-store=basic".into(),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
         // Without this, Chrome downloads tens of megabytes of prediction models into the profile.
         "--disable-features=MediaRouter,OptimizationHints,OptimizationGuideOnDeviceModel".into(),
-    ]
+    ];
+    args.extend(sys::KEYRING_ARG.map(String::from));
+    args
 }
 
 fn start() -> Result<Chrome, i32> {
     let profile = profile_dir().ok_or(-2)?;
     let browser = find_browser(&profile).ok_or(-1)?;
     let profile_lock = lock_profile(&profile).ok_or(-2)?;
-    // The shell moves the pipes to descriptors 3 and 4, where --remote-debugging-pipe expects them.
-    let mut child = Command::new("sh")
-        .args(["-c", "exec \"$0\" \"$@\" 3<&0 4>&1 0</dev/null 1>/dev/null"])
-        .args(&browser)
-        .args(["--headless=new", "--remote-debugging-pipe"])
-        .args(base_args(&profile))
-        .args(LEAN_ARGS)
-        .arg("about:blank")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| -1)?;
-    let stdin = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
+    let mut args = vec!["--headless=new".to_string(), "--remote-debugging-pipe".into()];
+    args.extend(base_args(&profile));
+    args.extend(LEAN_ARGS.map(String::from));
+    args.push("about:blank".into());
+    let (child, stdin, stdout) = sys::spawn_with_pipes(&browser, &args).map_err(|_| -1)?;
     let link = Arc::new(Link {
         stdin: Mutex::new(stdin),
         shared: Mutex::new(Shared { view: (800, 600), ..Shared::default() }),
@@ -547,10 +512,10 @@ impl Chrome {
         let place = format!("i={IMAGE_ID},p=1,c={cols},r={rows},C=1");
         let body = match &f.picture {
             Picture::Png(b64) => kitty_chunks(&format!("a=T,f=100,{place}"), b64),
-            Picture::Rgb { w, h, data } if graphics() == Graphics::Shm => {
+            Picture::Rgb { w, h, data } if sys::HAS_SHM && graphics() == Graphics::Shm => {
                 self.shm_count += 1;
                 let name = shm_name(self.shm_count);
-                if !shm_write(&name, data) {
+                if !sys::shm_write(&name, data) {
                     return;
                 }
                 self.clean_shm(2); // a stalled terminal must not fill memory
@@ -560,14 +525,14 @@ impl Chrome {
                 seq
             }
             Picture::Rgb { w, h, data } => {
-                match terminal_pixel_animation::render_half_block(data, *w, *h, cols, rows) {
+                match half_block_cells(data, *w, *h, cols, rows) {
                     // Each row is placed on its own: the page does not start at the left edge.
-                    Ok(cells) => half_block_string(&cells, cols, rows)
+                    Some(cells) => half_block_string(&cells, cols, rows)
                         .lines()
                         .enumerate()
                         .map(|(i, line)| format!("\x1b[{};{left}H{line}", top + i as u32))
                         .collect(),
-                    Err(_) => return,
+                    None => return,
                 }
             }
         };
@@ -581,9 +546,8 @@ impl Chrome {
     /// Removes shared memory the terminal did not take (it unlinks what it reads).
     fn clean_shm(&mut self, keep: usize) {
         while self.shm.len() > keep {
-            if let Some(name) = self.shm.pop_front().and_then(|n| std::ffi::CString::new(n).ok()) {
-                // SAFETY: valid C string; the object is ours or already gone.
-                unsafe { libc::shm_unlink(name.as_ptr()) };
+            if let Some(name) = self.shm.pop_front() {
+                sys::shm_remove(&name);
             }
         }
     }
@@ -640,12 +604,6 @@ pub unsafe extern "C" fn ame_chrome_login(url: *const c_char) -> i32 {
         Ok(s) if s.success() => 0,
         _ => -2,
     }
-}
-
-/// Readable when ame_chrome_pump has work.
-#[no_mangle]
-pub extern "C" fn ame_chrome_fd() -> i32 {
-    wake_fds()[0]
 }
 
 /// Opens url in a new browser tab. Returns its id, or 0.
@@ -732,9 +690,7 @@ pub extern "C" fn ame_chrome_show(tab: i32, w: u32, h: u32) {
 /// Returns 1 if titles, addresses or tabs changed.
 #[no_mangle]
 pub extern "C" fn ame_chrome_pump(top: u32, left: u32, cols: u32, rows: u32) -> i32 {
-    let mut junk = [0u8; 256];
-    // SAFETY: non-blocking read into a local buffer.
-    while unsafe { libc::read(wake_fds()[0], junk.as_mut_ptr().cast(), junk.len()) } == junk.len() as isize {}
+    sys::drain_wake();
     let changed = with(0, |c| {
         if c.in_flight.is_some_and(|t| t.elapsed() > REPLY_TIMEOUT) {
             c.in_flight = None;
@@ -799,7 +755,7 @@ pub extern "C" fn ame_chrome_frame_done() {
         c.in_flight = None;
         c.clean_shm(1);
     });
-    wake();
+    sys::wake();
 }
 
 /// Bits: 1 can go back, 2 can go forward, 4 loading, 8 a dialog is open. -1: the tab is gone.

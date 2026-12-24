@@ -654,7 +654,7 @@ main :: proc() {
 		start = resolve_input(os.args[1])
 	}
 
-	tty_raw_on()
+	ame_tty_raw()
 	ame_media_probe()
 	mouse_on()
 	fmt.print("\x1b[?1049h") // alternate screen: the browser leaves no scrollback behind
@@ -674,7 +674,7 @@ main :: proc() {
 			app.dirty = false
 			render(&app)
 		}
-		if wait_input(ame_chrome_timeout()) && !handle_key(&app, read_key()) {
+		if ame_tty_wait(ame_chrome_timeout()) && !handle_key(&app, read_key()) {
 			break
 		}
 		free_all(context.temp_allocator)
@@ -683,5 +683,5 @@ main :: proc() {
 	ame_chrome_stop()
 	mouse_off()
 	fmt.print("\x1b_Ga=d,d=A,q=2\x1b\\\x1b[0m\x1b[?25h\x1b[?1049l")
-	tty_restore()
+	ame_tty_restore()
 }

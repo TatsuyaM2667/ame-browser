@@ -2,6 +2,18 @@ ZIG   ?= zig
 ODIN  ?= odin
 CARGO ?= cargo
 
+ifeq ($(shell uname -s),Linux)
+# The Rust media lib bundles Odin braille code that repeats compiler-rt symbols; both copies are identical.
+LINK    := -Wl,--allow-multiple-definition
+RELEASE := $(LINK),--gc-sections,-s
+else ifeq ($(shell uname -s),Darwin)
+LINK    :=
+RELEASE := -Wl,-dead_strip
+else
+LINK    := -lexecinfo
+RELEASE := $(LINK) -Wl,--gc-sections,-s
+endif
+
 all: bin/ame
 
 lib/libame_core.a: core/render.zig
@@ -23,14 +35,17 @@ lib/ame_core.wasm: core/render.zig
 
 bin/ame: lib/libame_core.a lib/libame_media.a $(wildcard app/*.odin)
 	mkdir -p bin
-	# The Rust media lib bundles Odin braille code that repeats compiler-rt symbols; both copies are identical.
-	$(ODIN) build app -out:$@ -o:speed -extra-linker-flags:"-Wl,--allow-multiple-definition,--gc-sections,-s"
+	$(ODIN) build app -out:$@ -o:speed -extra-linker-flags:"$(RELEASE)"
 
 test: lib/libame_core.a lib/libame_media.a
 	$(ZIG) test core/render.zig
 	cd media && $(CARGO) test
 	mkdir -p bin
-	$(ODIN) test app -out:bin/ame-test -extra-linker-flags:"-Wl,--allow-multiple-definition"
+	$(ODIN) test app -out:bin/ame-test -extra-linker-flags:"$(LINK)"
+
+# Drives bin/ame in a terminal, with a real browser.
+smoke: bin/ame
+	python3 tests/smoke.py bin/ame
 
 wasm: lib/ame_core.wasm
 
@@ -41,11 +56,14 @@ PREFIX  ?= /usr/local
 DESTDIR ?=
 
 install: bin/ame
-	install -Dm755 bin/ame $(DESTDIR)$(PREFIX)/bin/ame
-	install -Dm644 scripts/firefox-import.sh $(DESTDIR)$(PREFIX)/share/ame/firefox-import.sh
-	install -Dm644 data/ame.desktop $(DESTDIR)$(PREFIX)/share/applications/ame.desktop
+	mkdir -p $(DESTDIR)$(PREFIX)/bin
+	install -m755 bin/ame $(DESTDIR)$(PREFIX)/bin/ame
+ifneq ($(shell uname -s),Darwin)
+	mkdir -p $(DESTDIR)$(PREFIX)/share/applications
+	install -m644 data/ame.desktop $(DESTDIR)$(PREFIX)/share/applications/ame.desktop
+endif
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/ame $(DESTDIR)$(PREFIX)/share/ame/firefox-import.sh $(DESTDIR)$(PREFIX)/share/applications/ame.desktop
 
-.PHONY: all test wasm clean install uninstall
+.PHONY: all test smoke wasm clean install uninstall

@@ -7,7 +7,7 @@
 
 - `core/render.zig` (Zig): HTML → テキスト変換、リンク抽出。ネイティブ静的ライブラリと wasm32 の両方にビルドできる。
 - `app/` (Odin): 取得・ナビゲーション・TUI。Zig と Rust のライブラリを C ABI 経由で呼ぶ。
-- `media/src/lib.rs` (Rust): 画像・動画の表示。`media/src/chrome.rs`: Chromium との通信（CDP）と画面の転送。
+- `media/src/lib.rs` (Rust): 画像・動画の表示。`media/src/chrome.rs`: Chromium との通信（CDP）と画面の転送。`media/src/sys.rs`: OS ごとの違い（端末入力、起動、共有メモリ）。
 
 ## ビルド・実行
 
@@ -15,8 +15,22 @@
 make test        # Zig / Rust / Odin のユニットテスト
 make wasm        # lib/ame_core.wasm を生成
 make             # bin/ame を生成（Zig / Odin / Rust / cargo が必要）
+make smoke       # 端末の中で ame を実際に操作するテスト（ブラウザと python3 が必要）
 ./bin/ame https://example.com/
 ```
+
+### 対応 OS
+
+| OS | ビルド | 備考 |
+|----|--------|------|
+| Linux（Arch、Chimera など） | `make` | Zig 0.17、Odin dev-2026-11、Rust 1.89 以降 |
+| macOS | `make` | 画像は共有メモリを使わず端末へ直接送るため、本物モードは Linux より重くなる |
+| FreeBSD | `gmake` | `pkg install odin zig rust gmake curl chromium` |
+| Windows 10 / 11 | `build.bat` | Visual Studio の C++ ビルドツールが必要。`bin\ame.exe` ができる。本物モードは Chrome か標準の Edge を使う |
+
+OpenBSD と NetBSD はコードの型検査だけで、動作は未確認です。
+ビルドに入るのはその OS 用のコードとライブラリだけです（分岐は `media/src/sys.rs` と `media/Cargo.toml`）。
+Windows Terminal は kitty graphics に対応していないため、画像と本物モードは粗いブロック表示になります。
 
 ## インストールと起動
 
@@ -71,12 +85,12 @@ make install PREFIX=$HOME/.local     # ユーザー領域（ランチャー登�
 
 - **切り替え**: `Ctrl-E`、または右上の「読む / 本物」。選んだモードはサイトごとに `~/.local/share/ame/sites` に記憶します。
 - **自動判定**: スクリプトがあるのに本文がほとんどないページ（HTML の 1% 未満かつ 1500 文字未満）は、自動で本物モードになります。
-- **必要なもの**: `chromium`、Google Chrome、Brave のどれか（Flatpak 版も可）。場所は `AME_CHROMIUM` で指定できます。
+- **必要なもの**: `chromium`、Google Chrome、Brave のどれか（Linux は Flatpak 版も可、macOS と Windows は Edge も可）。場所は `AME_CHROMIUM` で指定できます。
 - **キー**: 次のもの以外はすべてページに届きます。`Ctrl-L` `Ctrl-T` `Ctrl-W` `Ctrl-R` `Ctrl-F` `Ctrl-E`、`Ctrl-C`（選択をコピー）、`Alt-←` `Alt-→`（戻る・進む）、`Alt-1`〜`9`（タブ）、`Ctrl-Q`（終了）。
 - **ページからの確認**（「続けますか」など）: 最下行に出ます。`Enter` / `y` か `Esc` / `n` で答えます。
 - **ログイン**: `ame login [URL]` で、ame 専用プロファイルの Chromium が普通の窓で開きます。そこでログインすると本物モードでも使えます。ame と同時には使えません。
 - **拡張機能**: `ame login https://chromewebstore.google.com/` で開いた窓で追加・設定・削除すると、本物モードでも働きます（広告ブロックなど）。本物モードには拡張のボタンが出ないので、設定もこの窓で変えます。普段の Chrome に入れた拡張は引き継ぎません。
-- **プロファイル**: `~/.local/share/ame/chromium`（本人だけが読める）。普段の Chrome のデータには触れません。Cookie は OS の鍵束を使わずに保存するので、このフォルダーは人に渡さないでください。
+- **プロファイル**: `~/.local/share/ame/chromium`（本人だけが読める）。Windows では `%LOCALAPPDATA%\ame\chromium`。普段の Chrome のデータには触れません。Cookie は OS の鍵束を使わずに保存する（Linux・BSD・macOS）ので、このフォルダーは人に渡さないでください。
 - **表示**: kitty graphics protocol に対応した端末（kuraokami、ghostty、kitty など）では実画素、それ以外は粗いブロック表示です。対応は起動時に端末へ問い合わせて判定します。
 - **省電力・省メモリ**: 画面の更新は最大 30 fps。別のタブを見ている間、Chromium はページの描画を休みます（音は続きます）。本物モードのタブがなくなると 20 秒後に Chromium を終了し、次に使うときに起動し直します。ページのキャッシュは 64 MB まで、Chrome の同期は使いません。
 - **制限**: ダウンロード、ファイルの添付、カメラ・マイクは使えません。サイトには自動操作のブラウザ（HeadlessChrome）として見えるため、拒否されることがあります。
@@ -89,12 +103,13 @@ ame は `signedInUser.json` があるプロファイルを選び、DB をコピ�
 
 ## 画像・動画
 
-- 画像は、端末が kitty graphics protocol に対応していれば本物の画像、それ以外は half-block（`terminal-pixel-animation`）で表示します。
+- 画像は、端末が kitty graphics protocol に対応していれば本物の画像、それ以外は half-block（Linux では `terminal-pixel-animation`）で表示します。
 - 動画は ffmpeg でフレームを取り出し、half-block で 60 秒まで再生します。音声は `ffplay` があれば同時に流します。
 
 ## 制限
 
-- ページ取得は `curl` の呼び出しで行う（https を含む。`curl` が必要）。
+- ページ取得は `curl` の呼び出しで行う（https を含む。`curl` が必要。macOS と Windows には標準で入っている）。
+- Firefox の取り込みには `sqlite3` コマンドが必要。
 - 画像・動画の再生には `ffmpeg`（音声は任意で `ffplay`）が必要。
 - 以下は読むモードの制限。
 - JavaScript は実行しない。`<script>` / `<style>` / `<head>` は読み飛ばす。

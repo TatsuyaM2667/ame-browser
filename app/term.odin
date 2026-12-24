@@ -3,59 +3,24 @@ package ame
 import "core:fmt"
 import "core:strings"
 
-foreign import systerm "system:c"
-foreign systerm {
-	system :: proc(command: cstring) -> i32 ---
-	read   :: proc(fd: i32, buf: rawptr, count: uint) -> int ---
-	ioctl  :: proc(fd: i32, request: uint, #c_vararg args: ..rawptr) -> i32 ---
-	poll   :: proc(fds: [^]Poll_Fd, n: uint, timeout_ms: i32) -> i32 ---
-}
-
-// Linux values (x86_64 and aarch64).
-TIOCGWINSZ :: 0x5413
-FIONREAD   :: 0x541B
-
-POLLIN :: 1
-
-Poll_Fd :: struct {
-	fd:              i32,
-	events, revents: i16,
-}
-
-// Waits for input or for Chromium. Returns true if a key can be read.
-wait_input :: proc(timeout_ms: i32) -> bool {
-	fds := [2]Poll_Fd{{fd = 0, events = POLLIN}, {fd = ame_chrome_fd(), events = POLLIN}}
-	poll(&fds[0], 2, timeout_ms)
-	return fds[0].revents != 0
-}
-
-Winsize :: struct {
-	row, col, xpixel, ypixel: u16,
+// Terminal input, per operating system in media/src/sys.rs.
+foreign import media_tty "../lib/libame_media.a"
+foreign media_tty {
+	ame_tty_raw     :: proc() ---
+	ame_tty_restore :: proc() ---
+	ame_tty_size    :: proc(out: ^[4]u16) -> bool ---
+	ame_tty_wait    :: proc(timeout_ms: i32) -> bool ---
+	ame_tty_read    :: proc() -> i32 ---
+	ame_tty_ready   :: proc() -> bool ---
 }
 
 // Current terminal size as (cols, rows); falls back to 80x24.
 term_size :: proc() -> (cols, rows: int) {
-	ws: Winsize
-	if ioctl(1, TIOCGWINSZ, rawptr(&ws)) == 0 && ws.col > 0 && ws.row > 0 {
-		return int(ws.col), int(ws.row)
+	s: [4]u16
+	if ame_tty_size(&s) {
+		return int(s[0]), int(s[1])
 	}
 	return 80, 24
-}
-
-saved_tty: string
-
-// Character-at-a-time input without echo. ISIG is off so Ctrl-C arrives as a key.
-// Output processing stays on, so "\n" still starts a new line for the image output.
-tty_raw_on :: proc() {
-	saved_tty = strings.trim_space(string(capture("stty -g </dev/tty")))
-	// ixon and iexten off: Ctrl-Q, Ctrl-S and Ctrl-V are keys, not terminal controls.
-	system("stty -icanon -echo -isig -ixon -iexten min 1 time 0 </dev/tty")
-}
-
-tty_restore :: proc() {
-	if saved_tty != "" {
-		system(fmt.ctprintf("stty %s </dev/tty", saved_tty))
-	}
 }
 
 // Mouse reporting with SGR coordinates (1006): press, release, wheel and movement (1003, for hover
@@ -66,20 +31,6 @@ mouse_on :: proc() {
 
 mouse_off :: proc() {
 	fmt.print("\x1b[?2004l\x1b[?1006l\x1b[?1003l")
-}
-
-read_byte :: proc() -> int {
-	b: u8
-	if read(0, &b, 1) <= 0 {
-		return -1
-	}
-	return int(b)
-}
-
-// True if a byte is already waiting, so a lone Esc can be told from an escape sequence.
-input_ready :: proc() -> bool {
-	n: i32
-	return ioctl(0, FIONREAD, rawptr(&n)) == 0 && n > 0
 }
 
 Key_Kind :: enum {
@@ -209,7 +160,7 @@ decode_csi :: proc(params: string, final: u8) -> (k: Key) {
 read_until :: proc(terminator: string) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	for !strings.has_suffix(strings.to_string(b), terminator) {
-		c := read_byte()
+		c := ame_tty_read()
 		if c < 0 {
 			break
 		}
@@ -218,13 +169,13 @@ read_until :: proc(terminator: string) -> string {
 	return strings.trim_suffix(strings.to_string(b), terminator)
 }
 
-read_utf8 :: proc(k: ^Key, first: int) {
+read_utf8 :: proc(k: ^Key, first: i32) {
 	k.kind = .Text
 	k.text[0] = u8(first)
 	k.n = 1
 	size := 4 if first >= 0xF0 else 3 if first >= 0xE0 else 2 if first >= 0xC0 else 1
 	for k.n < size {
-		k.text[k.n] = u8(read_byte())
+		k.text[k.n] = u8(ame_tty_read())
 		k.n += 1
 	}
 }
@@ -232,10 +183,11 @@ read_utf8 :: proc(k: ^Key, first: int) {
 // Reads the rest of a sequence that started with ESC.
 read_escape :: proc() -> (k: Key) {
 	k.kind = .Esc
-	if !input_ready() {
+	// A lone Esc, or the start of a sequence?
+	if !ame_tty_ready() {
 		return
 	}
-	c := read_byte()
+	c := ame_tty_read()
 	switch {
 	case c == '_': // answer to a picture: ESC _ G ... ESC \
 		reply := read_until("\x1b\\")
@@ -243,7 +195,7 @@ read_escape :: proc() -> (k: Key) {
 	case c == '[' || c == 'O':
 		params := strings.builder_make(context.temp_allocator)
 		for {
-			f := read_byte()
+			f := ame_tty_read()
 			if f < 0 {
 				return Key{}
 			}
@@ -265,7 +217,7 @@ read_escape :: proc() -> (k: Key) {
 
 read_key :: proc() -> Key {
 	k: Key
-	c := read_byte()
+	c := ame_tty_read()
 	switch {
 	case c < 0 || c == 17: // EOF, Ctrl-Q
 		k.kind = .Quit

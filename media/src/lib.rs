@@ -4,6 +4,7 @@
 //!   ame_media_show_image  – decode bytes, print with the kitty protocol or half-blocks
 //!   ame_media_probe       – ask the terminal which picture protocol it supports
 //!   ame_chrome_*          – real mode, see chrome.rs
+//!   ame_tty_*, ame_run    – terminal input and running programs, see sys.rs
 //!   ame_media_play_video  – ffmpeg decodes a URL/path, frames are printed in place
 use std::ffi::CStr;
 use std::io::{self, Cursor, Read, Write};
@@ -12,9 +13,9 @@ use std::process::{Child, Command, Stdio};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use terminal_pixel_animation::render_half_block;
 
 mod chrome;
+mod sys;
 
 /// How pictures reach the terminal, best last.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -37,26 +38,6 @@ fn shm_name(n: u64) -> String {
     format!("/ame-{}-{n}", std::process::id())
 }
 
-/// Creates a shared memory object (user-only) holding data. The terminal unlinks it after reading.
-fn shm_write(name: &str, data: &[u8]) -> bool {
-    use std::os::fd::FromRawFd;
-    let Ok(c) = std::ffi::CString::new(name) else { return false };
-    // SAFETY: c is a valid C string; the returned descriptor is owned by the File.
-    let mut file = unsafe {
-        let fd = libc::shm_open(c.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600);
-        if fd < 0 {
-            return false;
-        }
-        std::fs::File::from_raw_fd(fd)
-    };
-    let ok = file.write_all(data).is_ok();
-    if !ok {
-        // SAFETY: as above.
-        unsafe { libc::shm_unlink(c.as_ptr()) };
-    }
-    ok
-}
-
 /// Reads the answers to the two test pictures (31: direct, 32: shared memory).
 fn graphics_from_replies(replies: &str) -> Graphics {
     if replies.contains("\x1b_Gi=32;OK") {
@@ -71,41 +52,29 @@ fn graphics_from_replies(replies: &str) -> Graphics {
 /// Asks the terminal what it can draw. Call once, after switching the tty to raw input.
 #[no_mangle]
 pub extern "C" fn ame_media_probe() {
-    extern "C" fn resized(_: libc::c_int) {
-        chrome::wake();
-    }
-    // A resized window wakes the UI loop, so the loop needs no timer. The descriptors must exist first.
-    chrome::ame_chrome_fd();
-    // SAFETY: the handler only writes one byte to a pipe, which is allowed in a signal handler.
-    unsafe { libc::signal(libc::SIGWINCH, resized as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    let mut ask = String::from("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
     let name = shm_name(0);
-    shm_write(&name, &[0, 0, 0]);
+    if sys::HAS_SHM {
+        sys::shm_write(&name, &[0, 0, 0]);
+        ask += &format!("\x1b_Gi=32,s=1,v=1,a=q,t=s,f=24,S=3;{}\x1b\\", STANDARD.encode(&name));
+    }
     // Every terminal answers the last request (device attributes), so an unknown picture request ends there.
-    write_stdout(&format!(
-        "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b_Gi=32,s=1,v=1,a=q,t=s,f=24,S=3;{}\x1b\\\x1b[c",
-        STANDARD.encode(&name)
-    ));
+    write_stdout(&(ask + "\x1b[c"));
     let mut got = Vec::new();
     let end = std::time::Instant::now() + std::time::Duration::from_millis(700);
     loop {
         let text = String::from_utf8_lossy(&got).into_owned();
         let left = end.saturating_duration_since(std::time::Instant::now()).as_millis() as i32;
         let answered = text.rfind("\x1b[?").is_some_and(|i| text[i..].ends_with('c'));
-        let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-        let mut b = 0u8;
-        // SAFETY: pfd is a valid pollfd and we read at most one byte into a local.
-        let read = !answered
-            && unsafe { libc::poll(&mut pfd, 1, left) > 0 && libc::read(0, (&mut b as *mut u8).cast(), 1) == 1 };
-        if !read {
+        // answered: the terminal has sent everything it is going to send.
+        let b = if !answered && sys::ready(left) { sys::read_byte() } else { -1 };
+        let Ok(b) = u8::try_from(b) else {
             let _ = GRAPHICS.set(graphics_from_replies(&text));
             break;
-        }
+        };
         got.push(b);
     }
-    if let Ok(c) = std::ffi::CString::new(name) {
-        // SAFETY: valid C string; fails harmlessly if the terminal already removed it.
-        unsafe { libc::shm_unlink(c.as_ptr()) };
-    }
+    sys::shm_remove(&name);
 }
 
 /// Kitty graphics protocol: base64 payload split into <=4096-byte chunks; `head` goes on the first.
@@ -126,6 +95,38 @@ fn kitty_chunks(head: &str, b64: &str) -> String {
         }
     }
     out
+}
+
+/// RGB pixels to half-block cells (see half_block_string), keeping the aspect ratio.
+#[cfg(target_os = "linux")]
+fn half_block_cells(rgb: &[u8], w: u32, h: u32, cols: u32, rows: u32) -> Option<Vec<u8>> {
+    terminal_pixel_animation::render_half_block(rgb, w, h, cols, rows).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+use portable_half_block as half_block_cells;
+
+/// The same picture without terminal-pixel-animation, whose build only works on Linux.
+#[cfg(any(test, not(target_os = "linux")))]
+fn portable_half_block(rgb: &[u8], w: u32, h: u32, cols: u32, rows: u32) -> Option<Vec<u8>> {
+    let (tw, th) = (cols, rows * 2);
+    if w == 0 || h == 0 || rgb.len() < w as usize * h as usize * 3 {
+        return None;
+    }
+    let scale = (tw as f32 / w as f32).min(th as f32 / h as f32);
+    let (dw, dh) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+    let (left, top) = ((tw - dw) / 2, (th - dh) / 2);
+    let mut cells = vec![0; (cols * rows * 6) as usize];
+    for y in 0..dh {
+        for x in 0..dw {
+            let from = |v: u32, max: u32| ((v as f32 / scale) as u32).min(max - 1) as usize;
+            let src = (from(y, h) * w as usize + from(x, w)) * 3;
+            let (cx, cy) = (x + left, y + top);
+            let dst = ((cy / 2 * cols + cx) * 6 + cy % 2 * 3) as usize;
+            cells[dst..dst + 3].copy_from_slice(&rgb[src..src + 3]);
+        }
+    }
+    Some(cells)
 }
 
 /// Half-block cells: 6 bytes each, [top RGB, bottom RGB]. Top pixel is the
@@ -176,26 +177,18 @@ pub unsafe extern "C" fn ame_media_show_image(data: *const u8, len: usize, cols:
     }
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
-    match render_half_block(rgb.as_raw(), w, h, cols, rows) {
-        Ok(cells) => {
+    match half_block_cells(rgb.as_raw(), w, h, cols, rows) {
+        Some(cells) => {
             write_stdout(&half_block_string(&cells, cols, rows));
             0
         }
-        Err(_) => -1,
+        None => -1,
     }
 }
 
 /// True if the user pressed q, Esc or Ctrl-C (the terminal is in no-echo, no-signal mode).
 fn stop_requested() -> bool {
-    let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-    // SAFETY: pfd is a valid pollfd and we read at most one byte into a local.
-    unsafe {
-        if libc::poll(&mut pfd, 1, 0) <= 0 || pfd.revents & libc::POLLIN == 0 {
-            return false;
-        }
-        let mut b = 0u8;
-        libc::read(0, (&mut b as *mut u8).cast(), 1) == 1 && matches!(b, b'q' | b'Q' | 3 | 27)
-    }
+    sys::ready(0) && matches!(u8::try_from(sys::read_byte()), Ok(b'q' | b'Q' | 3 | 27))
 }
 
 /// Plays a video (URL or local path) inside a cols x rows cell area for `seconds`.
@@ -236,7 +229,7 @@ pub unsafe extern "C" fn ame_media_play_video(src: *const c_char, cols: u32, row
     let mut frame = vec![0u8; (pw * ph * 3) as usize];
     let mut first = true;
     while !stop_requested() && stdout.read_exact(&mut frame).is_ok() {
-        let Ok(cells) = render_half_block(&frame, pw, ph, cols, rows) else {
+        let Some(cells) = half_block_cells(&frame, pw, ph, cols, rows) else {
             break;
         };
         let up = if first { String::new() } else { format!("\x1b[{rows}A\r") };
@@ -246,8 +239,7 @@ pub unsafe extern "C" fn ame_media_play_video(src: *const c_char, cols: u32, row
     // Stop ffmpeg even if it is still producing frames (user pressed q).
     drop(stdout);
     // Drop the rest of an escape sequence (arrow key, mouse click) so it is not read as typing.
-    // SAFETY: tcflush only discards pending input on fd 0.
-    unsafe { libc::tcflush(0, libc::TCIFLUSH) };
+    sys::drop_input();
     let _ = ffmpeg.kill();
     let _ = ffmpeg.wait();
     if let Some(a) = audio.as_mut() {
@@ -283,6 +275,16 @@ mod tests {
         let cells = [255, 0, 0, 0, 0, 255];
         let s = half_block_string(&cells, 1, 1);
         assert!(s.starts_with("\x1b[38;2;255;0;0m\x1b[48;2;0;0;255m"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn portable_half_block_draws_the_same() {
+        let rgb: Vec<u8> = (0..37 * 23 * 3).map(|i| (i * 7 % 251) as u8).collect();
+        for (cols, rows) in [(10, 5), (80, 24), (3, 40)] {
+            assert_eq!(portable_half_block(&rgb, 37, 23, cols, rows), half_block_cells(&rgb, 37, 23, cols, rows));
+        }
+        assert_eq!(portable_half_block(&rgb, 99, 99, 5, 5), None);
     }
 
     #[test]

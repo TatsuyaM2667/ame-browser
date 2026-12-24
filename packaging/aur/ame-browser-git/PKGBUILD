@@ -38,7 +38,8 @@ _env() {
 prepare() {
 	cd ame-browser
 	_env
-	cargo fetch --locked --manifest-path media/Cargo.toml
+	# Only what this machine needs: the lock file also names libraries for other systems.
+	cargo fetch --locked --target "$(rustc --print host-tuple)" --manifest-path media/Cargo.toml
 }
 
 build() {

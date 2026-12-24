@@ -13,7 +13,6 @@ foreign chrome {
 	ame_chrome_start      :: proc() -> i32 ---
 	ame_chrome_stop       :: proc() ---
 	ame_chrome_login      :: proc(url: cstring) -> i32 ---
-	ame_chrome_fd         :: proc() -> i32 ---
 	ame_chrome_open       :: proc(url: cstring) -> i32 ---
 	ame_chrome_navigate   :: proc(tab: i32, url: cstring) ---
 	ame_chrome_go         :: proc(tab: i32, dir: i32) -> i32 ---
@@ -74,11 +73,19 @@ url_host :: proc(url: string) -> string {
 
 // Sites where the user chose a mode: "real host" or "read host" per line.
 sites_path :: proc() -> string {
-	data := os.get_env("XDG_DATA_HOME", context.temp_allocator)
-	if data == "" {
-		data = fmt.tprintf("%s/.local/share", os.get_env("HOME", context.temp_allocator))
+	return fmt.tprintf("%s/ame/sites", data_dir())
+}
+
+// The same folder as data_home in media/src/chrome.rs.
+data_dir :: proc() -> string {
+	if data := os.get_env("XDG_DATA_HOME", context.temp_allocator); data != "" {
+		return data
 	}
-	return fmt.tprintf("%s/ame/sites", data)
+	when ODIN_OS == .Windows {
+		return os.get_env("LOCALAPPDATA", context.temp_allocator)
+	} else {
+		return fmt.tprintf("%s/.local/share", os.get_env("HOME", context.temp_allocator))
+	}
 }
 
 parse_sites :: proc(text: string) -> map[string]bool {
@@ -144,9 +151,9 @@ needs_scripts :: proc(p: Page) -> bool {
 
 // Page area in pixels. Without a pixel size from the terminal a cell counts as 8x16.
 cell_size :: proc() -> (w, h: int) {
-	ws: Winsize
-	if ioctl(1, TIOCGWINSZ, rawptr(&ws)) == 0 && ws.col > 0 && ws.row > 0 && ws.xpixel >= ws.col && ws.ypixel >= ws.row {
-		return int(ws.xpixel) / int(ws.col), int(ws.ypixel) / int(ws.row)
+	s: [4]u16
+	if ame_tty_size(&s) && s[2] >= s[0] && s[3] >= s[1] {
+		return int(s[2]) / int(s[0]), int(s[3]) / int(s[1])
 	}
 	return 8, 16
 }

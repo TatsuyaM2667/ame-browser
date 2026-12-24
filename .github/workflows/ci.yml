@@ -1,0 +1,96 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+env:
+  ODIN: https://github.com/odin-lang/Odin/releases/download/dev-2026-11
+  ZIG: https://ziglang.org/download/0.17.1
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Odin and Zig
+        run: |
+          mkdir ../tools && cd ../tools
+          curl -fsSL $ODIN/odin-linux-amd64-dev-2026-11.tar.gz | tar xz
+          curl -fsSL $ZIG/zig-x86_64-linux-0.17.1.tar.xz | tar xJ
+          echo "$(echo $PWD/odin-*)" >> $GITHUB_PATH
+          echo "$(echo $PWD/zig-*)" >> $GITHUB_PATH
+      - run: make
+      - run: make test
+      - run: make smoke
+
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 20
+    steps:
+      - run: pacman -Syu --noconfirm git rust zig clang chromium python curl
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Odin
+        run: |
+          mkdir /tools && cd /tools
+          curl -fsSL $ODIN/odin-linux-amd64-dev-2026-11.tar.gz | tar xz
+          echo "$(echo $PWD/odin-*)" >> $GITHUB_PATH
+      - run: make
+      - run: make test
+      - name: make smoke (Chromium refuses its sandbox as root in a container)
+        run: |
+          printf '#!/bin/sh\nexec chromium --no-sandbox "$@"\n' > /tools/browser && chmod +x /tools/browser
+          AME_CHROMIUM=/tools/browser make smoke
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Odin and Zig
+        run: |
+          mkdir ../tools && cd ../tools
+          curl -fsSL $ODIN/odin-macos-arm64-dev-2026-11.tar.gz | tar xz
+          curl -fsSL $ZIG/zig-aarch64-macos-0.17.1.tar.xz | tar xJ
+          echo "$(echo $PWD/odin-*)" >> $GITHUB_PATH
+          echo "$(echo $PWD/zig-*)" >> $GITHUB_PATH
+      - run: make
+      - run: make test
+      - run: make smoke
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Odin and Zig
+        shell: bash
+        run: |
+          mkdir ../tools && cd ../tools
+          curl -fsSLo odin.zip $ODIN/odin-windows-amd64-dev-2026-11.zip
+          curl -fsSLo zig.zip $ZIG/zig-x86_64-windows-0.17.1.zip
+          7z x -y -oodin odin.zip >/dev/null && 7z x -y -ozig zig.zip >/dev/null
+          for exe in odin zig; do cygpath -w "$(dirname "$(find "$PWD/$exe" -name $exe.exe | head -1)")" >> $GITHUB_PATH; done
+      - run: .\build.bat test
+        shell: cmd
+      - run: pip install pywinpty
+      - run: python tests/smoke.py bin/ame.exe
+
+  freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        with:
+          usesh: true
+          prepare: |
+            mkdir -p /usr/local/etc/pkg/repos
+            echo 'FreeBSD: { url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest" }' > /usr/local/etc/pkg/repos/FreeBSD.conf
+            pkg install -y odin zig rust chromium gmake python3 curl
+          run: |
+            gmake
+            gmake test
+            printf '#!/bin/sh\nexec chrome --no-sandbox "$@"\n' > /tmp/browser && chmod +x /tmp/browser
+            AME_CHROMIUM=/tmp/browser gmake smoke
