@@ -30,13 +30,11 @@ const TITLE_GAP: Duration = Duration::from_millis(450);
 /// The browser is closed after this long without a real-mode tab; starting it again takes under a second.
 const UNUSED_LIMIT: Duration = Duration::from_secs(20);
 /// Settings that save memory and background work without weakening the isolation between sites.
-const LEAN_ARGS: [&str; 7] = [
+const LEAN_ARGS: [&str; 5] = [
     "--enable-low-end-device-mode",
     "--process-per-site",
-    "--disable-extensions",
     "--disable-component-extensions-with-background-pages",
     "--disable-sync",
-    "--disable-features=MediaRouter,OptimizationHints,OptimizationGuideOnDeviceModel",
     "--disk-cache-size=67108864",
 ];
 
@@ -417,12 +415,14 @@ fn lock_profile(profile: &std::path::Path) -> Option<std::fs::File> {
 }
 
 /// Flags shared by the headless browser and `ame login`; both must store cookies the same way.
-fn base_args(profile: &std::path::Path) -> [String; 4] {
+fn base_args(profile: &std::path::Path) -> [String; 5] {
     [
         format!("--user-data-dir={}", profile.display()),
         "--password-store=basic".into(),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
+        // Without this, Chrome downloads tens of megabytes of prediction models into the profile.
+        "--disable-features=MediaRouter,OptimizationHints,OptimizationGuideOnDeviceModel".into(),
     ]
 }
 
