@@ -19,7 +19,7 @@ foreign chrome {
 	ame_chrome_go         :: proc(tab: i32, dir: i32) -> i32 ---
 	ame_chrome_close      :: proc(tab: i32) ---
 	ame_chrome_show       :: proc(tab: i32, w, h: u32) ---
-	ame_chrome_pump       :: proc(top, cols, rows: u32) -> i32 ---
+	ame_chrome_pump       :: proc(top, left, cols, rows: u32) -> i32 ---
 	ame_chrome_timeout    :: proc() -> i32 ---
 	ame_chrome_frame_done :: proc() ---
 	ame_chrome_flags      :: proc(tab: i32) -> i32 ---
@@ -37,8 +37,8 @@ FLAG_LOADING :: 4
 FLAG_DIALOG  :: 8
 
 // First screen row of the page, and how many rows the UI takes in total.
-PAGE_TOP :: 4
-UI_ROWS  :: 5
+PAGE_TOP :: 3
+UI_ROWS  :: 4
 
 // A page with scripts whose text is under 1% of its HTML, and short, is an app that reading mode cannot
 // show. Measured: YouTube, X, Discord, Spotify have 0-0.3%; Wikipedia, GitHub, Qiita, HN have 1.6% or more.
@@ -158,7 +158,7 @@ page_rows :: proc(app: ^App) -> int {
 // Makes Chromium send pictures of the active tab, or stop when it is in reading mode.
 sync_real :: proc(app: ^App) {
 	cw, ch := cell_size()
-	ame_chrome_show(app.tabs[app.active].real, u32(app.cols * cw), u32(page_rows(app) * ch))
+	ame_chrome_show(app.tabs[app.active].real, u32(page_cols(app) * cw), u32(page_rows(app) * ch))
 }
 
 // Opens url in Chromium in this tab. Returns false (with a message) if that is not possible.
@@ -212,7 +212,7 @@ toggle_real :: proc(app: ^App) {
 
 // Takes in what Chromium reported: pictures, titles, windows opened or closed by pages.
 pump_real :: proc(app: ^App) {
-	if ame_chrome_pump(PAGE_TOP, u32(app.cols), u32(page_rows(app))) != 0 {
+	if ame_chrome_pump(PAGE_TOP, u32(side_width(app) + 1), u32(page_cols(app)), u32(page_rows(app))) != 0 {
 		app.dirty = true
 	}
 	for id := ame_chrome_popup(); id != 0; id = ame_chrome_popup() {
@@ -283,14 +283,14 @@ real_key :: proc(k: Key) -> bool {
 	return true
 }
 
-in_page :: proc(app: ^App, row: int) -> bool {
-	return row >= PAGE_TOP && row < PAGE_TOP + page_rows(app)
+in_page :: proc(app: ^App, row, col: int) -> bool {
+	return col > side_width(app) && row >= PAGE_TOP && row < PAGE_TOP + page_rows(app)
 }
 
 // Sends a mouse event to the page. A drag that leaves the page area still ends on the page.
 real_mouse :: proc(app: ^App, k: Key) {
 	cw, ch := cell_size()
-	x := i32((2 * k.mx - 1) * cw / 2)
+	x := i32(clamp((2 * (k.mx - side_width(app)) - 1) * cw / 2, 0, page_cols(app) * cw - 1))
 	y := i32(clamp((2 * (k.my - PAGE_TOP) + 1) * ch / 2, 0, page_rows(app) * ch - 1))
 	button := i32(k.mb)
 	switch {

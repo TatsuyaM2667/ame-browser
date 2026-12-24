@@ -32,6 +32,14 @@ next_page_form_becomes_a_link :: proc(t: ^testing.T) {
 }
 
 @(test)
+titles_are_plain_text :: proc(t: ^testing.T) {
+	title := page_title("<head><title lang=ja>\n A &amp; \x1b[2Jあ </title>")
+	defer delete(title)
+	testing.expect_value(t, title, "A &  [2Jあ")
+	testing.expect_value(t, page_title("<p>none</p>"), "")
+}
+
+@(test)
 last_page_and_bot_check :: proc(t: ^testing.T) {
 	last := "<p>r</p>"
 	testing.expect_value(t, string(lite_page(transmute([]byte)last)), last)

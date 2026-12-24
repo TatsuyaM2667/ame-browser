@@ -55,7 +55,7 @@ App :: struct {
 }
 
 // Colours (256-colour palette).
-SGR_STRIP    :: "\x1b[38;5;250;48;5;234m"
+SGR_SIDE     :: "\x1b[38;5;250;48;5;234m"
 SGR_TAB_ON   :: "\x1b[1;38;5;231;48;5;25m"
 SGR_TAB_OFF  :: "\x1b[38;5;250;48;5;236m"
 SGR_TOOLBAR  :: "\x1b[38;5;250;48;5;235m"
@@ -272,6 +272,9 @@ tab_title :: proc(t: Tab) -> string {
 	case "about:history":
 		return "履歴"
 	}
+	if t.real == 0 && t.page.title != "" {
+		return t.page.title
+	}
 	s := tab_url(t)
 	if i := strings.index(s, "://"); i >= 0 {
 		s = s[i + 3:]
@@ -282,8 +285,49 @@ tab_title :: proc(t: Tab) -> string {
 	return s
 }
 
+// Width of the tab column with its border. Narrow terminals get tab numbers only.
+side_width :: proc(app: ^App) -> int {
+	return 24 if app.cols >= 80 else 5
+}
+
+page_cols :: proc(app: ^App) -> int {
+	return max(app.cols - side_width(app), 10)
+}
+
 content_width :: proc(app: ^App) -> int {
-	return max(app.cols - 4, 20)
+	return max(page_cols(app) - 4, 20)
+}
+
+// The tab column: one row per tab with its close button, then the new-tab button.
+draw_tabs :: proc(app: ^App, b: ^strings.Builder, side: int) {
+	w := side - 1 // without the border
+	wide := w > 10
+	height := app.rows - 2
+	// With more tabs than rows, the list moves so that the active one stays visible.
+	first := max(app.active - (height - 2), 0)
+	for k in 0 ..< height {
+		row := k + 1
+		i := first + k
+		fmt.sbprintf(b, "\x1b[%d;1H", row)
+		switch {
+		case i < len(app.tabs) && k < height - 1:
+			sgr := SGR_TAB_ON if i == app.active else SGR_SIDE
+			if wide {
+				write_bar(b, fmt.tprintf(" %s", truncate(tab_title(app.tabs[i]), w - 5)), sgr, w - 3)
+				write_bar(b, " ×", sgr, 3)
+				add_hit(app, row, w - 2, w, .Tab_Close, i)
+			} else {
+				write_bar(b, fmt.tprintf(" %d", i + 1), sgr, w)
+			}
+			add_hit(app, row, 1, w, .Tab, i)
+		case i == len(app.tabs) || k == height - 1 && i < len(app.tabs):
+			write_bar(b, " + 新しいタブ" if wide else " +", SGR_SIDE, w)
+			add_hit(app, row, 1, w, .New_Tab)
+		case:
+			write_bar(b, "", SGR_SIDE, w)
+		}
+		strings.write_string(b, SGR_RULE + "│\x1b[0m")
+	}
 }
 
 // Re-wraps the active page when the terminal width changed.
@@ -294,7 +338,7 @@ ensure_layout :: proc(app: ^App) {
 	}
 }
 
-// Layout columns (1-based) of the toolbar. Back, forward and reload are 3 cells wide.
+// Layout columns of the toolbar, counted from the tab column. Back, forward and reload are 3 cells wide.
 NAV_TEXT :: "  ‹   ›   ⟳  "
 FIELD_X  :: 14
 ENGINE_W :: 6 // the 読む / 本物 switch at the right end
@@ -307,46 +351,21 @@ render :: proc(app: ^App) {
 	tab := &app.tabs[app.active]
 	strings.write_string(&b, "\x1b[?25l")
 
-	// Row 1: tab strip. Each tab has a close button; "+" opens a new tab.
-	fmt.sbprintf(&b, "\x1b[1;1H")
-	strip: strings.Builder = strings.builder_make(context.temp_allocator)
-	x := 1
-	for t, i in app.tabs {
-		label := fmt.tprintf(" %s  ", truncate(tab_title(t), 22))
-		seg_w := text_width(label) + 2 // plus "× "
-		if x + seg_w + 4 > cols {
-			break
-		}
-		strings.write_string(&strip, SGR_TAB_ON if i == app.active else SGR_TAB_OFF)
-		strings.write_string(&strip, label)
-		add_hit(app, 1, x + seg_w - 2, x + seg_w - 2, .Tab_Close, i)
-		strings.write_string(&strip, "×")
-		strings.write_string(&strip, " \x1b[0m")
-		add_hit(app, 1, x, x + seg_w - 1, .Tab, i)
-		strings.write_string(&strip, SGR_STRIP)
-		strings.write_byte(&strip, ' ')
-		x += seg_w + 1
-	}
-	strings.write_string(&strip, SGR_STRIP)
-	strings.write_string(&strip, " + ")
-	add_hit(app, 1, x + 1, x + 1, .New_Tab)
-	x += 3
-	for _ in x ..< cols + 1 {
-		strings.write_byte(&strip, ' ')
-	}
-	strings.write_string(&strip, "\x1b[0m")
-	strings.write_string(&b, strings.to_string(strip))
+	side := side_width(app)
+	page_x := side + 1
+	draw_tabs(app, &b, side)
 
-	// Row 2: toolbar with navigation buttons and the address field.
-	fmt.sbprintf(&b, "\x1b[2;1H")
-	field_w := max(cols - FIELD_X + 1 - ENGINE_W, 10)
-	add_hit(app, 2, 2, 4, .Back)
-	add_hit(app, 2, 6, 8, .Forward)
-	add_hit(app, 2, 10, 12, .Reload)
+	// Row 1: toolbar with navigation buttons and the address field.
+	fmt.sbprintf(&b, "\x1b[1;%dH", page_x)
+	field_x := side + FIELD_X
+	field_w := max(cols - field_x + 1 - ENGINE_W, 10)
+	add_hit(app, 1, side + 2, side + 4, .Back)
+	add_hit(app, 1, side + 6, side + 8, .Forward)
+	add_hit(app, 1, side + 10, side + 12, .Reload)
 	strings.write_string(&b, SGR_TOOLBAR)
 	strings.write_string(&b, NAV_TEXT)
 	strings.write_string(&b, "\x1b[0m")
-	add_hit(app, 2, FIELD_X, FIELD_X + field_w - 1, .Address)
+	add_hit(app, 1, field_x, field_x + field_w - 1, .Address)
 	if app.mode == .Address {
 		avail := field_w - 2
 		before := string(app.input[:app.cursor])
@@ -359,27 +378,27 @@ render :: proc(app: ^App) {
 	}
 
 	write_bar(&b, " 本物 " if tab.real != 0 else " 読む ", SGR_TAB_ON if tab.real != 0 else SGR_TAB_OFF, ENGINE_W)
-	add_hit(app, 2, FIELD_X + field_w, cols, .Engine)
+	add_hit(app, 1, field_x + field_w, cols, .Engine)
 
-	// Row 3: rule under the toolbar.
-	fmt.sbprintf(&b, "\x1b[3;1H")
+	// Row 2: rule under the toolbar.
+	fmt.sbprintf(&b, "\x1b[2;%dH", page_x)
 	strings.write_string(&b, SGR_RULE)
-	for _ in 0 ..< cols {
+	for _ in side ..< cols {
 		strings.write_string(&b, "─")
 	}
 	strings.write_string(&b, "\x1b[0m")
 
-	// Rows 4 .. rows-2: the page. In real mode Chromium's picture is there (pump_real draws it).
+	// Rows 3 .. rows-2: the page. In real mode Chromium's picture is there (pump_real draws it).
 	height := rows - UI_ROWS if tab.real == 0 else 0
 	lines := tab.page.lines
 	if height > 0 {
 		tab.scroll = clamp(tab.scroll, 0, max(len(lines) - height, 0))
 		for k in 0 ..< height {
 			row := PAGE_TOP + k
-			fmt.sbprintf(&b, "\x1b[%d;1H", row)
+			fmt.sbprintf(&b, "\x1b[%d;%dH", row, page_x)
 			strings.write_string(&b, "  ")
 			if idx := tab.scroll + k; idx < len(lines) {
-				write_content(app, &b, lines[idx], row, 3)
+				write_content(app, &b, lines[idx], row, page_x + 2)
 			}
 			strings.write_string(&b, "\x1b[0m\x1b[K")
 		}

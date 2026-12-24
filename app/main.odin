@@ -287,7 +287,7 @@ contains_any_range :: proc(hl: []bool) -> bool {
 
 // Mouse: wheel scrolls; a left click acts on whatever is under the pointer.
 handle_mouse :: proc(app: ^App, k: Key) {
-	if app.tabs[app.active].real != 0 && (in_page(app, k.my) || app.dragging) {
+	if app.tabs[app.active].real != 0 && (in_page(app, k.my, k.mx) || app.dragging) {
 		if k.press && !k.motion && app.mode != .Normal {
 			app.mode = .Normal
 			app.dirty = true
@@ -299,6 +299,11 @@ handle_mouse :: proc(app: ^App, k: Key) {
 		return
 	}
 	app.dirty = true
+	if k.mb >= 64 && k.mx <= side_width(app) {
+		// The wheel over the tab column steps through the tabs.
+		app.active = clamp(app.active + (1 if k.mb == 65 else -1), 0, len(app.tabs) - 1)
+		return
+	}
 	if app.tabs[app.active].real != 0 && k.mb >= 64 {
 		return
 	}

@@ -33,6 +33,7 @@ Item :: struct {
 
 Page :: struct {
 	url:   string,
+	title: string,
 	raw:   []byte,
 	width: int,
 	lines: []string,
@@ -285,6 +286,21 @@ layout :: proc(p: ^Page, width: int) {
 	p.items = items[:]
 }
 
+// Text of the first <title>, on one line and without control codes. Empty if there is none.
+page_title :: proc(html: string) -> string {
+	i := strings.index(html, "<title")
+	if i < 0 {
+		return ""
+	}
+	_, _, rest := strings.partition(html[i:], ">")
+	text, _, _ := strings.partition(rest, "</")
+	b := strings.builder_make(context.temp_allocator)
+	for r in html_unescape(text) {
+		strings.write_rune(&b, ' ' if r < 0x20 || (r >= 0x7f && r < 0xA0) else r)
+	}
+	return strings.clone(strings.trim_space(strings.to_string(b)))
+}
+
 load_page :: proc(url: string, width: int) -> (p: Page, ok: bool) {
 	raw: []byte
 	if strings.has_prefix(url, "about:") {
@@ -301,6 +317,7 @@ load_page :: proc(url: string, width: int) -> (p: Page, ok: bool) {
 	p.url = strings.clone(url)
 	p.raw = make([]byte, len(raw))
 	copy(p.raw, raw)
+	p.title = page_title(string(p.raw))
 	layout(&p, width)
 	return p, true
 }

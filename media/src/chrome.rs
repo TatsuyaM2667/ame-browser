@@ -543,7 +543,7 @@ impl Chrome {
         self.link.send(session, "Page.startScreencast", json!({"format": format, "quality": 90}));
     }
 
-    fn draw(&mut self, f: &Frame, top: u32, cols: u32, rows: u32) {
+    fn draw(&mut self, f: &Frame, top: u32, left: u32, cols: u32, rows: u32) {
         let place = format!("i={IMAGE_ID},p=1,c={cols},r={rows},C=1");
         let body = match &f.picture {
             Picture::Png(b64) => kitty_chunks(&format!("a=T,f=100,{place}"), b64),
@@ -561,13 +561,18 @@ impl Chrome {
             }
             Picture::Rgb { w, h, data } => {
                 match terminal_pixel_animation::render_half_block(data, *w, *h, cols, rows) {
-                    Ok(cells) => half_block_string(&cells, cols, rows),
+                    // Each row is placed on its own: the page does not start at the left edge.
+                    Ok(cells) => half_block_string(&cells, cols, rows)
+                        .lines()
+                        .enumerate()
+                        .map(|(i, line)| format!("\x1b[{};{left}H{line}", top + i as u32))
+                        .collect(),
                     Err(_) => return,
                 }
             }
         };
         // Synchronized update (2026): the terminal shows the new picture in one step.
-        write_stdout(&format!("\x1b[?2026h\x1b[{top};1H{body}\x1b[?2026l"));
+        write_stdout(&format!("\x1b[?2026h\x1b[{top};{left}H{body}\x1b[?2026l"));
         if graphics() != Graphics::HalfBlock {
             self.in_flight = Some(Instant::now());
         }
@@ -723,10 +728,10 @@ pub extern "C" fn ame_chrome_show(tab: i32, w: u32, h: u32) {
     })
 }
 
-/// Handles what arrived since the last call and draws the newest picture at screen row `top`.
+/// Handles what arrived since the last call and draws the newest picture at screen cell `top`, `left`.
 /// Returns 1 if titles, addresses or tabs changed.
 #[no_mangle]
-pub extern "C" fn ame_chrome_pump(top: u32, cols: u32, rows: u32) -> i32 {
+pub extern "C" fn ame_chrome_pump(top: u32, left: u32, cols: u32, rows: u32) -> i32 {
     let mut junk = [0u8; 256];
     // SAFETY: non-blocking read into a local buffer.
     while unsafe { libc::read(wake_fds()[0], junk.as_mut_ptr().cast(), junk.len()) } == junk.len() as isize {}
@@ -755,7 +760,7 @@ pub extern "C" fn ame_chrome_pump(top: u32, cols: u32, rows: u32) -> i32 {
         }
         if let Some(f) = frame {
             c.drawn = Some(Instant::now());
-            c.draw(&f, top, cols, rows);
+            c.draw(&f, top, left, cols, rows);
             c.link.ack(&f.session, &f.ack);
         }
         i32::from(changed)
