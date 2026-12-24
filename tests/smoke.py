@@ -1,6 +1,6 @@
 """Runs ame in a terminal and uses it like a person would: python3 tests/smoke.py bin/ame
 Needs a browser for real mode. On Windows also: pip install pywinpty"""
-import http.server, os, re, sys, threading, time
+import http.server, os, re, shutil, sys, tempfile, threading, time
 
 COLS, ROWS = 100, 40
 SIDE = 24  # tab column
@@ -107,6 +107,13 @@ server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 site = f"http://127.0.0.1:{server.server_port}"
 
+# Not the user's own profile and settings. Flatpak looks for its browsers in the same folder.
+data = tempfile.mkdtemp(prefix="ame-test-")
+flatpak = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "flatpak")
+if os.path.isdir(flatpak):
+    os.symlink(flatpak, os.path.join(data, "flatpak"))
+os.environ["XDG_DATA_HOME"] = data
+
 t = Terminal([os.path.abspath(sys.argv[1]), site + "/read.html"])
 t.text = ""
 check("reading mode shows text", t, lambda: None, "plain text works", 20)
@@ -124,4 +131,5 @@ while time.time() < end and not t.ended and not (os.name == "nt" and not t.p.isa
 done = t.ended or (os.name == "nt" and not t.p.isalive())
 code = t.exit_code() if done else "still running"
 print("PASS" if code == 0 else "FAIL", "Ctrl-Q ends ame:", code)
+shutil.rmtree(data, ignore_errors=True)  # removes the link to flatpak, not what it points to
 sys.exit(1 if failed or code != 0 else 0)
